@@ -179,6 +179,14 @@ class ByteApp(App):
             self.status.text = "Голосовой сервис доступен на Android"
         else:
             self.refresh()
+
+        # При возврате из чата обновляем текущий корневой экран,
+        # а при первом запуске возвращаем экран для build().
+        if self.root is not None:
+            self.root.clear_widgets()
+            self.root.add_widget(root)
+            self.root_widget = self.root
+            return self.root
         return root
 
     def show_chat(self):
@@ -270,7 +278,11 @@ class ByteApp(App):
                                               radius=[dp(12)])
             bubble.bind(pos=lambda w, *_: setattr(w.bg, "pos", w.pos),
                         size=lambda w, *_: setattr(w.bg, "size", w.size))
-            row = BoxLayout(size_hint_y=None, height=dp(10), padding=(dp(2), 0))
+
+            # Высота строки следует за реальной высотой пузыря сообщения.
+            row = BoxLayout(size_hint_y=None, height=bubble.height + dp(4),
+                            padding=(dp(2), 0))
+            bubble.bind(height=lambda w, h: setattr(row, "height", h + dp(4)))
             row.add_widget(bubble)
             self.chat_list.add_widget(row)
         Clock.schedule_once(lambda *_: setattr(self.chat_scroll, "scroll_y", 0), 0.05)
