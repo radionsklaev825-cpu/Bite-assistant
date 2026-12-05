@@ -2,6 +2,7 @@
 """Байт: главный экран и встроенный текстовый чат."""
 import json
 import os
+import threading
 
 from kivy.app import App
 from kivy.clock import Clock
@@ -16,6 +17,8 @@ from kivy.uix.scrollview import ScrollView
 from kivy.uix.textinput import TextInput
 from kivy.uix.widget import Widget
 from kivy.utils import get_color_from_hex, platform
+
+from client import AIClient, AIClientError
 
 Window.clearcolor = get_color_from_hex("#050B1F")
 
@@ -121,6 +124,8 @@ class ByteApp(App):
         self.droid = Droid() if platform == "android" else None
         self.running = False
         self.chat_messages = []
+        self.ai_client = AIClient()
+        self.ai_busy = False
         self.chat_file = os.path.join(self.user_data_dir, "chat_history.json")
         self.load_chat()
         self.show_home()
@@ -180,8 +185,6 @@ class ByteApp(App):
         else:
             self.refresh()
 
-        # При возврате из чата обновляем текущий корневой экран,
-        # а при первом запуске возвращаем экран для build().
         if self.root is not None:
             self.root.clear_widgets()
             self.root.add_widget(root)
@@ -214,13 +217,13 @@ class ByteApp(App):
         self.chat_scroll.add_widget(self.chat_list)
         root.add_widget(self.chat_scroll)
 
-        notice = Label(
-            text="Интерфейс чата готов. Генеративный ИИ ещё не подключён — сообщения сохраняются на устройстве.",
-            size_hint_y=None, height=dp(48), font_size=sp(11),
+        self.notice = Label(
+            text="Байт подключается к ИИ-серверу через интернет.",
+            size_hint_y=None, height=dp(42), font_size=sp(11),
             color=get_color_from_hex(MUTED), halign="center", valign="middle"
         )
-        notice.bind(size=lambda w, s: setattr(w, "text_size", (s[0], None)))
-        root.add_widget(notice)
+        self.notice.bind(size=lambda w, s: setattr(w, "text_size", (s[0], None)))
+        root.add_widget(self.notice)
 
         composer = BoxLayout(size_hint_y=None, height=dp(54), spacing=dp(7))
         self.chat_input = TextInput(
@@ -233,11 +236,11 @@ class ByteApp(App):
             cursor_color=get_color_from_hex("#FFFFFF")
         )
         self.chat_input.bind(on_text_validate=self.send_message)
-        send = NeonButton(text="➤", size_hint_x=None, width=dp(56),
-                          font_size=sp(22), bold=True)
-        send.bind(on_release=self.send_message)
+        self.send_button = NeonButton(text="➤", size_hint_x=None, width=dp(56),
+                                      font_size=sp(22), bold=True)
+        self.send_button.bind(on_release=self.send_message)
         composer.add_widget(self.chat_input)
-        composer.add_widget(send)
+        composer.add_widget(self.send_button)
         root.add_widget(composer)
 
         self.root_widget = root
@@ -278,17 +281,16 @@ class ByteApp(App):
                                               radius=[dp(12)])
             bubble.bind(pos=lambda w, *_: setattr(w.bg, "pos", w.pos),
                         size=lambda w, *_: setattr(w.bg, "size", w.size))
-
-            # Высота строки следует за реальной высотой пузыря сообщения.
             row = BoxLayout(size_hint_y=None, height=bubble.height + dp(4),
                             padding=(dp(2), 0))
             bubble.bind(height=lambda w, h: setattr(row, "height", h + dp(4)))
             row.add_widget(bubble)
             self.chat_list.add_widget(row)
-        Clock.schedule_once(lambda *_: setattr(self.chat_scroll, "scroll_y", 0), 0.05)
+        if hasattr(self, "chat_scroll"):
+            Clock.schedule_once(lambda *_: setattr(self.chat_scroll, "scroll_y", 0), 0.05)
 
     def send_message(self, *_):
-        if not hasattr(self, "chat_input"):
+        if not hasattr(self, "chat_input") or self.ai_busy:
             return
         message = self.chat_input.text.strip()
         if not message:
@@ -298,13 +300,49 @@ class ByteApp(App):
         self.chat_input.text = ""
         self.save_chat()
         self.render_messages()
+        self.ai_busy = True
+        if hasattr(self, "send_button"):
+            self.send_button.disabled = True
+        if hasattr(self, "notice"):
+            self.notice.text = "Байт думает…"
+        history = [
+            {"role": item["role"], "content": item["text"]}
+            for item in self.chat_messages[-12:]
+            if item.get("role") in ("user", "assistant")
+        ]
+        threading.Thread(target=self._request_ai, args=(history,), daemon=True).start()
+
+    def _request_ai(self, history):
+        try:
+            answer = self.ai_client.chat(history)
+            Clock.schedule_once(lambda dt: self._finish_ai(answer, None), 0)
+        except AIClientError as exc:
+            error_text = str(exc)
+            Clock.schedule_once(lambda dt: self._finish_ai(None, error_text), 0)
+        except Exception:
+            Clock.schedule_once(
+                lambda dt: self._finish_ai(None, "Не удалось связаться с ИИ-сервером."),
+                0
+            )
+
+    def _finish_ai(self, answer, error):
+        self.ai_busy = False
+        if hasattr(self, "send_button"):
+            self.send_button.disabled = False
+        if hasattr(self, "notice"):
+            self.notice.text = "Готово" if answer else "Не удалось получить ответ"
+        text = answer if answer else ("Ошибка: " + error)
+        self.chat_messages.append({"role": "assistant", "text": text})
+        self.chat_messages = self.chat_messages[-200:]
+        self.save_chat()
+        self.render_messages()
 
     def clear_chat(self):
         self.chat_messages = []
         self.save_chat()
         self.render_messages()
 
-    # ---------- голосовой сервис: сохранена прежняя логика ----------
+    # ---------- голосовой сервис: прежняя логика ----------
     def refresh(self, *_):
         if self.droid is None or not hasattr(self, "button"):
             return
