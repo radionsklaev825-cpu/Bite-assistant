@@ -37,18 +37,8 @@ class Droid:
     """Всё, что связано с Android, в одном месте."""
 
     def __init__(self):
-        from jnius import autoclass, PythonJavaClass, java_method
-        from android import activity as android_activity
+        from jnius import autoclass
         self.autoclass = autoclass
-        self.PythonJavaClass = PythonJavaClass
-        self.java_method = java_method
-        self.android_activity = android_activity
-        self._activity_result_callback = None
-        self._activity_result_bound = False
-        self._tts = None
-        self._tts_ready = False
-        self._tts_pending = []
-        self._tts_init_listener = None
         self.act = autoclass("org.kivy.android.PythonActivity").mActivity
         self.pkg = str(self.act.getPackageName())
         self.Intent = autoclass("android.content.Intent")
@@ -98,75 +88,407 @@ class Droid:
         except Exception:
             pass
 
-    def bind_activity_result(self, callback):
-        # python-for-android exposes Activity results through android.activity,
-        # not through PythonActivity.bind(). Bind once to avoid duplicate calls.
-        self._activity_result_callback = callback
-        if not self._activity_result_bound:
-            self.android_activity.bind(on_activity_result=self._dispatch_activity_result)
-            self._activity_result_bound = True
+    # ---------- плавающий робот и компактный Android-чат ----------
+    def _dp(self, value):
+        return int(value * float(self.act.getResources().getDisplayMetrics().density))
 
-    def _dispatch_activity_result(self, request_code, result_code, intent):
-        callback = self._activity_result_callback
-        if callback is not None:
-            callback(request_code, result_code, intent)
-
-    def start_speech_recognition(self, request_code):
-        Intent = self.autoclass("android.content.Intent")
-        RecognizerIntent = self.autoclass("android.speech.RecognizerIntent")
-        intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
-        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL,
-                       RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ru-RU")
-        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "ru-RU")
-        intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-        intent.putExtra(RecognizerIntent.EXTRA_PROMPT, "Говори, я слушаю")
-        self.act.startActivityForResult(intent, request_code)
-
-    def _init_tts(self):
-        TextToSpeech = self.autoclass("android.speech.tts.TextToSpeech")
-        Locale = self.autoclass("java.util.Locale")
+    def _run_ui(self, callback):
+        from jnius import PythonJavaClass, java_method
         droid = self
-
-        class InitListener(self.PythonJavaClass):
-            __javainterfaces__ = ["android/speech/tts/TextToSpeech$OnInitListener"]
+        class UiTask(PythonJavaClass):
+            __javainterfaces__ = ["java/lang/Runnable"]
             __javacontext__ = "app"
+            @java_method("()V")
+            def run(task_self):
+                callback()
+        task = self._keep_java(UiTask())
+        self.act.runOnUiThread(task)
 
-            @self.java_method("(I)V")
-            def onInit(listener_self, status):
-                try:
-                    if status == TextToSpeech.SUCCESS:
-                        result = droid._tts.setLanguage(Locale.forLanguageTag("ru-RU"))
-                        droid._tts_ready = result not in (
-                            TextToSpeech.LANG_MISSING_DATA,
-                            TextToSpeech.LANG_NOT_SUPPORTED,
-                        )
-                    else:
-                        droid._tts_ready = False
-                except Exception:
-                    droid._tts_ready = False
-                pending = list(droid._tts_pending)
-                droid._tts_pending.clear()
-                if droid._tts_ready:
-                    for item in pending:
-                        droid._speak_now(item)
+    def _post_overlay(self, delay_ms, callback):
+        from jnius import PythonJavaClass, java_method
+        droid = self
+        class OverlayTask(PythonJavaClass):
+            __javainterfaces__ = ["java/lang/Runnable"]
+            __javacontext__ = "app"
+            @java_method("()V")
+            def run(task_self):
+                callback()
+        task = self._keep_java(OverlayTask())
+        self._overlay_handler.postDelayed(task, int(delay_ms))
 
-        self._tts_init_listener = InitListener()
-        self._tts = TextToSpeech(self.act, self._tts_init_listener)
+    def _keep_java(self, obj):
+        if not hasattr(self, "_overlay_refs"):
+            self._overlay_refs = []
+        self._overlay_refs.append(obj)
+        return obj
 
-    def _speak_now(self, text):
-        TextToSpeech = self.autoclass("android.speech.tts.TextToSpeech")
-        self._tts.speak(str(text), TextToSpeech.QUEUE_FLUSH, None, "byte_reply")
+    def show_floating_robot(self, app):
+        """Создаёт настоящий Android overlay, не Kivy-виджет внутри Activity."""
+        if not self.can_overlay():
+            return False
+        self._overlay_app = app
+        self._run_ui(self._create_robot_overlay)
+        return True
 
-    def speak(self, text):
-        if not text:
+    def _create_robot_overlay(self):
+        if getattr(self, "_robot_view", None) is not None:
             return
-        if self._tts is None:
-            self._init_tts()
-        if self._tts_ready:
-            self._speak_now(text)
-        else:
-            self._tts_pending.append(str(text))
+        from jnius import PythonJavaClass, java_method
+        View = self.autoclass("android.view.View")
+        Gravity = self.autoclass("android.view.Gravity")
+        WindowManager = self.autoclass("android.view.WindowManager")
+        LayoutParams = self.autoclass("android.view.WindowManager$LayoutParams")
+        TextView = self.autoclass("android.widget.TextView")
+        LinearLayout = self.autoclass("android.widget.LinearLayout")
+        GradientDrawable = self.autoclass("android.graphics.drawable.GradientDrawable")
+        Color = self.autoclass("android.graphics.Color")
+        Handler = self.autoclass("android.os.Handler")
+        Looper = self.autoclass("android.os.Looper")
+        self._overlay_refs = []
+        self._overlay_handler = Handler(Looper.getMainLooper())
+        self._wm = self.act.getSystemService(self.Context.WINDOW_SERVICE)
+        self._robot_sleeping = False
+        self._robot_last_touch = 0
+        self._robot_drag = None
+
+        robot = TextView(self.act)
+        robot.setText("●  ●")
+        robot.setTextColor(Color.WHITE)
+        robot.setTextSize(17)
+        robot.setGravity(Gravity.CENTER)
+        robot.setElevation(self._dp(8))
+        bg = GradientDrawable()
+        bg.setColor(Color.rgb(25, 105, 245))
+        bg.setCornerRadius(self._dp(28))
+        bg.setStroke(self._dp(2), Color.rgb(125, 190, 255))
+        robot.setBackground(bg)
+        self._robot_view = robot
+        params = LayoutParams(self._dp(58), self._dp(58),
+                              LayoutParams.TYPE_APPLICATION_OVERLAY,
+                              LayoutParams.FLAG_NOT_FOCUSABLE | LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                              self.autoclass("android.graphics.PixelFormat").TRANSLUCENT)
+        params.gravity = Gravity.TOP | Gravity.RIGHT
+        params.x = self._dp(14)
+        params.y = self._dp(115)
+        self._robot_params = params
+
+        droid = self
+        class RobotTouch(PythonJavaClass):
+            __javainterfaces__ = ["android/view/View$OnTouchListener"]
+            __javacontext__ = "app"
+            @java_method("(Landroid/view/View;Landroid/view/MotionEvent;)Z")
+            def onTouch(listener_self, view, event):
+                action = event.getActionMasked()
+                if action == 0:
+                    droid._robot_drag = (event.getRawX(), event.getRawY(),
+                                         droid._robot_params.x, droid._robot_params.y)
+                    return True
+                if action == 2 and droid._robot_drag is not None:
+                    sx, sy, ox, oy = droid._robot_drag
+                    dx, dy = event.getRawX() - sx, event.getRawY() - sy
+                    if abs(dx) + abs(dy) > droid._dp(7):
+                        droid._robot_params.x = max(0, int(ox - dx))
+                        droid._robot_params.y = max(0, int(oy + dy))
+                        try:
+                            droid._wm.updateViewLayout(droid._robot_view, droid._robot_params)
+                        except Exception:
+                            pass
+                    return True
+                if action == 1:
+                    dragged = False
+                    if droid._robot_drag is not None:
+                        sx, sy, ox, oy = droid._robot_drag
+                        dragged = abs(event.getRawX()-sx) + abs(event.getRawY()-sy) > droid._dp(7)
+                    droid._robot_drag = None
+                    if not dragged:
+                        droid.wake_robot()
+                    else:
+                        droid.reset_robot_idle()
+                    return True
+                return True
+        self._keep_java(RobotTouch())
+        robot.setOnTouchListener(self._overlay_refs[-1])
+        self._wm.addView(robot, params)
+
+        z = TextView(self.act)
+        z.setTextColor(Color.WHITE)
+        z.setTextSize(15)
+        z.setAlpha(0.0)
+        z.setTranslationY(self._dp(0))
+        zparams = LayoutParams(self._dp(58), self._dp(28),
+                               LayoutParams.TYPE_APPLICATION_OVERLAY,
+                               LayoutParams.FLAG_NOT_FOCUSABLE | LayoutParams.FLAG_NOT_TOUCHABLE |
+                               LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                               self.autoclass("android.graphics.PixelFormat").TRANSLUCENT)
+        zparams.gravity = Gravity.TOP | Gravity.RIGHT
+        zparams.x = params.x
+        zparams.y = params.y - self._dp(22)
+        self._z_view, self._z_params = z, zparams
+        self._wm.addView(z, zparams)
+
+        self._chat_panel = None
+        self._chat_text = None
+        self._chat_input = None
+        self._robot_blink()
+        self.reset_robot_idle()
+
+    def _robot_blink(self):
+        if getattr(self, "_robot_view", None) is None:
+            return
+        if not self._robot_sleeping:
+            try:
+                self._robot_view.setText("—  —")
+                self._post_overlay(150, self._blink_open)
+            except Exception:
+                return
+        self._post_overlay(3600, self._blink_tick)
+
+    def _blink_open(self):
+        if getattr(self, "_robot_view", None) is not None and not self._robot_sleeping:
+            self._robot_view.setText("●  ●")
+
+    def _blink_tick(self):
+        self._robot_blink()
+
+    def reset_robot_idle(self):
+        if not hasattr(self, "_overlay_handler"):
+            return
+        self._robot_last_touch += 1
+        token = self._robot_last_touch
+        self._robot_sleeping = False
+        if getattr(self, "_robot_view", None) is not None:
+            self._robot_view.setText("●  ●")
+        if getattr(self, "_z_view", None) is not None:
+            self._z_view.setText("")
+            self._z_view.setAlpha(0.0)
+        self._schedule_sleep(token)
+
+    def _schedule_sleep(self, token):
+        from jnius import PythonJavaClass, java_method
+        droid = self
+        class SleepTask(PythonJavaClass):
+            __javainterfaces__ = ["java/lang/Runnable"]
+            __javacontext__ = "app"
+            @java_method("()V")
+            def run(task_self):
+                if token == droid._robot_last_touch and getattr(droid, "_robot_view", None) is not None:
+                    droid._robot_sleeping = True
+                    droid._robot_view.setText("—  —")
+                    droid._animate_sleep_z()
+        task = self._keep_java(SleepTask())
+        self._overlay_handler.postDelayed(task, 10000)
+
+    def _animate_sleep_z(self):
+        if getattr(self, "_z_view", None) is None:
+            return
+        try:
+            self._z_view.setText("Z")
+            self._z_view.setAlpha(1.0)
+            self._z_view.animate().translationY(-self._dp(18)).alpha(0.15).setDuration(1300).start()
+            self._post_overlay(1400, self._show_second_z)
+        except Exception:
+            pass
+
+    def _show_second_z(self):
+        if self._robot_sleeping and self._z_view is not None:
+            self._z_view.setText("Z  z")
+            self._z_view.setAlpha(1.0)
+            self._z_view.setTranslationY(0)
+            self._z_view.animate().translationY(-self._dp(18)).alpha(0.15).setDuration(1300).start()
+            self._post_overlay(2800, self._animate_sleep_z)
+
+    def wake_robot(self):
+        if getattr(self, "_robot_view", None) is None:
+            return
+        self.reset_robot_idle()
+        try:
+            self._robot_view.setText("●  ●")
+            self._robot_view.animate().scaleX(1.22).scaleY(1.22).setDuration(1500).withEndAction(
+                self._wake_second_half()).start()
+            self._overlay_handler.postDelayed(self._open_chat_runnable(), 3000)
+        except Exception:
+            self.open_compact_chat()
+
+    def _wake_second_half(self):
+        from jnius import PythonJavaClass, java_method
+        droid = self
+        class End(PythonJavaClass):
+            __javainterfaces__ = ["java/lang/Runnable"]
+            __javacontext__ = "app"
+            @java_method("()V")
+            def run(end_self):
+                if getattr(droid, "_robot_view", None) is not None:
+                    droid._robot_view.animate().scaleX(1.0).scaleY(1.0).setDuration(1500).start()
+        return self._keep_java(End())
+
+    def _open_chat_runnable(self):
+        from jnius import PythonJavaClass, java_method
+        droid = self
+        class OpenChat(PythonJavaClass):
+            __javainterfaces__ = ["java/lang/Runnable"]
+            __javacontext__ = "app"
+            @java_method("()V")
+            def run(task_self):
+                droid.open_compact_chat()
+        return self._keep_java(OpenChat())
+
+    def open_compact_chat(self):
+        if getattr(self, "_robot_view", None) is None:
+            return
+        if getattr(self, "_chat_panel", None) is not None:
+            return
+        from jnius import PythonJavaClass, java_method
+        LinearLayout = self.autoclass("android.widget.LinearLayout")
+        TextView = self.autoclass("android.widget.TextView")
+        EditText = self.autoclass("android.widget.EditText")
+        Button = self.autoclass("android.widget.Button")
+        ScrollView = self.autoclass("android.widget.ScrollView")
+        Gravity = self.autoclass("android.view.Gravity")
+        LayoutParams = self.autoclass("android.view.WindowManager$LayoutParams")
+        Color = self.autoclass("android.graphics.Color")
+        GradientDrawable = self.autoclass("android.graphics.drawable.GradientDrawable")
+        panel = LinearLayout(self.act)
+        panel.setOrientation(1)
+        panel.setPadding(self._dp(10), self._dp(8), self._dp(10), self._dp(8))
+        panel.setBackgroundColor(Color.rgb(10, 20, 43))
+        header = LinearLayout(self.act)
+        header.setOrientation(0)
+        title = TextView(self.act)
+        title.setText("Байт")
+        title.setTextColor(Color.rgb(210, 230, 255))
+        title.setTextSize(17)
+        title.setGravity(Gravity.CENTER_VERTICAL)
+        header.addView(title, LinearLayout.LayoutParams(0, self._dp(42), 1))
+        close = Button(self.act)
+        close.setText("×")
+        header.addView(close, LinearLayout.LayoutParams(self._dp(46), self._dp(42)))
+        panel.addView(header)
+        scroll = ScrollView(self.act)
+        history = TextView(self.act)
+        history.setTextColor(Color.rgb(220, 233, 255))
+        history.setTextSize(13)
+        history.setPadding(self._dp(4), self._dp(8), self._dp(4), self._dp(8))
+        scroll.addView(history)
+        panel.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1))
+        composer = LinearLayout(self.act)
+        composer.setOrientation(0)
+        edit = EditText(self.act)
+        edit.setSingleLine(True)
+        edit.setTextSize(14)
+        edit.setHint("Сообщение…")
+        edit.setTextColor(Color.WHITE)
+        edit.setHintTextColor(Color.LTGRAY)
+        composer.addView(edit, LinearLayout.LayoutParams(0, self._dp(48), 1))
+        send = Button(self.act)
+        send.setText("➤")
+        composer.addView(send, LinearLayout.LayoutParams(self._dp(54), self._dp(48)))
+        panel.addView(composer)
+        back = Button(self.act)
+        back.setText("Открыть приложение")
+        panel.addView(back, LinearLayout.LayoutParams(-1, self._dp(42)))
+        pp = LayoutParams(self._dp(310), self._dp(390),
+                          LayoutParams.TYPE_APPLICATION_OVERLAY,
+                          LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                          self.autoclass("android.graphics.PixelFormat").TRANSLUCENT)
+        pp.gravity = Gravity.TOP | Gravity.RIGHT
+        pp.x = self._dp(12)
+        pp.y = self._dp(180)
+        self._chat_panel, self._chat_text, self._chat_input = panel, history, edit
+        self._chat_params = pp
+        panel.setAlpha(0.0)
+        panel.setScaleX(0.94)
+        panel.setScaleY(0.94)
+        self._wm.addView(panel, pp)
+        panel.animate().alpha(1.0).scaleX(1.0).scaleY(1.0).setDuration(260).start()
+        droid = self
+        class PanelDrag(PythonJavaClass):
+            __javainterfaces__ = ["android/view/View$OnTouchListener"]
+            __javacontext__ = "app"
+            @java_method("(Landroid/view/View;Landroid/view/MotionEvent;)Z")
+            def onTouch(listener_self, view, event):
+                action = event.getActionMasked()
+                if action == 0:
+                    droid._panel_drag_start = (event.getRawX(), event.getRawY(),
+                                               droid._chat_params.x, droid._chat_params.y)
+                    return True
+                if action == 2 and getattr(droid, "_panel_drag_start", None) is not None:
+                    sx, sy, ox, oy = droid._panel_drag_start
+                    droid._chat_params.x = max(0, int(ox - (event.getRawX() - sx)))
+                    droid._chat_params.y = max(0, int(oy + (event.getRawY() - sy)))
+                    try:
+                        droid._wm.updateViewLayout(droid._chat_panel, droid._chat_params)
+                    except Exception:
+                        pass
+                    return True
+                if action == 1:
+                    droid._panel_drag_start = None
+                    return True
+                return True
+        self._keep_java(PanelDrag())
+        title.setOnTouchListener(self._overlay_refs[-1])
+        class CloseClick(PythonJavaClass):
+            __javainterfaces__ = ["android/view/View$OnClickListener"]
+            __javacontext__ = "app"
+            @java_method("(Landroid/view/View;)V")
+            def onClick(listener_self, view):
+                droid.close_compact_chat()
+        class SendClick(PythonJavaClass):
+            __javainterfaces__ = ["android/view/View$OnClickListener"]
+            __javacontext__ = "app"
+            @java_method("(Landroid/view/View;)V")
+            def onClick(listener_self, view):
+                msg = str(droid._chat_input.getText().toString()).strip()
+                if msg:
+                    droid._chat_input.setText("")
+                    droid._overlay_app.send_overlay_message(msg)
+        class MainClick(PythonJavaClass):
+            __javainterfaces__ = ["android/view/View$OnClickListener"]
+            __javacontext__ = "app"
+            @java_method("(Landroid/view/View;)V")
+            def onClick(listener_self, view):
+                it = droid.act.getPackageManager().getLaunchIntentForPackage(droid.pkg)
+                if it is not None:
+                    it.addFlags(droid.Intent.FLAG_ACTIVITY_NEW_TASK | droid.Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+                    droid.act.startActivity(it)
+        self._keep_java(CloseClick()); close.setOnClickListener(self._overlay_refs[-1])
+        self._keep_java(SendClick()); send.setOnClickListener(self._overlay_refs[-1])
+        self._keep_java(MainClick()); back.setOnClickListener(self._overlay_refs[-1])
+        self.refresh_compact_chat()
+        self.reset_robot_idle()
+
+    def refresh_compact_chat(self):
+        if getattr(self, "_chat_text", None) is None:
+            return
+        lines = []
+        for item in self._overlay_app.chat_messages[-30:]:
+            who = "Ты" if item.get("role") == "user" else "Байт"
+            lines.append(who + ": " + item.get("text", ""))
+        self._chat_text.setText("\n\n".join(lines) if lines else "Начни разговор с Байтом")
+
+    def close_compact_chat(self):
+        if getattr(self, "_chat_panel", None) is not None:
+            try:
+                self._wm.removeView(self._chat_panel)
+            except Exception:
+                pass
+            self._chat_panel = None
+            self._chat_text = None
+            self._chat_input = None
+            self.reset_robot_idle()
+
+    def hide_floating_overlay(self):
+        def remove():
+            self.close_compact_chat()
+            for attr in ("_z_view", "_robot_view"):
+                view = getattr(self, attr, None)
+                if view is not None:
+                    try:
+                        self._wm.removeView(view)
+                    except Exception:
+                        pass
+                    setattr(self, attr, None)
+        if getattr(self, "_wm", None) is not None:
+            self._run_ui(remove)
 
     def status_text(self):
         try:
@@ -212,11 +534,6 @@ class ByteApp(App):
         self.request_queue = queue.Queue()
         self.queue_thread = None
         self.queue_lock = threading.Lock()
-        self.voice_continuous = False
-        self.voice_listening = False
-        self.voice_reply_enabled = True
-        self.speech_request_code = 7412
-        self.tts = None
         self._scroll_to_bottom = True
         self.chat_file = os.path.join(self.user_data_dir, "chat_history.json")
         self.load_chat()
@@ -292,9 +609,9 @@ class ByteApp(App):
         back = Button(text="‹ Назад", size_hint_x=None, width=dp(92),
                       background_normal="", background_color=get_color_from_hex("#18345F"))
         back.bind(on_release=lambda *_: self.show_home())
-        title = Label(text="Чат с Байтом", font_size=sp(20), bold=True,
+        title = Label(text="Чат с Байтом", font_size=sp(16), bold=True,
                       color=get_color_from_hex(TEXT))
-        clear = Button(text="Очистить", size_hint_x=None, width=dp(82),
+        clear = Button(text="Очистить", size_hint_x=None, width=dp(76),
                        background_normal="", background_color=get_color_from_hex("#3A263B"))
         clear.bind(on_release=lambda *_: self.clear_chat())
         header.add_widget(back)
@@ -302,7 +619,8 @@ class ByteApp(App):
         header.add_widget(clear)
         root.add_widget(header)
 
-        self.chat_scroll = ScrollView(do_scroll_x=False, bar_width=dp(4))
+        self.chat_scroll = ScrollView(do_scroll_x=False, bar_width=dp(4),
+                                     scroll_type=["bars", "content"])
         self.chat_list = BoxLayout(orientation="vertical", size_hint_y=None,
                                    spacing=dp(9), padding=(dp(2), dp(8)))
         self.chat_list.bind(minimum_height=self.chat_list.setter("height"))
@@ -317,7 +635,7 @@ class ByteApp(App):
         self.notice.bind(size=lambda w, s: setattr(w, "text_size", (s[0], None)))
         root.add_widget(self.notice)
 
-        composer = BoxLayout(size_hint_y=None, height=dp(58), spacing=dp(7))
+        composer = BoxLayout(size_hint_y=None, height=dp(54), spacing=dp(6))
         self.chat_input = TextInput(
             hint_text="Напиши сообщение Байту…", multiline=False,
             font_size=sp(16), padding=(dp(12), dp(14)),
@@ -329,24 +647,12 @@ class ByteApp(App):
             size_hint_x=1
         )
         self.chat_input.bind(on_text_validate=self.send_message)
-        self.mic_button = Button(
-            text="MIC", size_hint_x=None, width=dp(50), font_size=sp(13),
-            background_normal="", background_color=get_color_from_hex("#18345F"),
-            color=get_color_from_hex(TEXT)
-        )
-        self.mic_button.bind(on_release=self.toggle_voice_mode)
-        self.voice_mode_button = Button(
-            text="1x", size_hint_x=None, width=dp(42), font_size=sp(12),
-            background_normal="", background_color=get_color_from_hex("#26324D"),
-            color=get_color_from_hex(TEXT)
-        )
-        self.voice_mode_button.bind(on_release=self.switch_voice_mode)
-        self.send_button = NeonButton(text="SEND", size_hint_x=None, width=dp(56),
-                                      font_size=sp(25), bold=True)
+        # Голосовой сервис для запуска приложений работает отдельно;
+        # поле чата остаётся текстовым, без режима голосового диалога.
+        self.send_button = NeonButton(text="➤", size_hint_x=None, width=dp(48),
+                                      font_size=sp(22), bold=True)
         self.send_button.bind(on_release=self.send_message)
         composer.add_widget(self.chat_input)
-        composer.add_widget(self.voice_mode_button)
-        composer.add_widget(self.mic_button)
         composer.add_widget(self.send_button)
         root.add_widget(composer)
 
@@ -410,6 +716,10 @@ class ByteApp(App):
         self.save_chat()
         self._scroll_to_bottom = True
         self.render_messages()
+        if any(word in message.lower() for word in ("погод", "температур", "дожд", "ветер")):
+            self.notice.text = "Уточняю погоду…"
+            threading.Thread(target=self._weather_worker, args=(message,), daemon=True).start()
+            return
         with self.queue_lock:
             self.request_queue.put(message)
             self.ai_busy = True
@@ -472,82 +782,96 @@ class ByteApp(App):
         self.save_chat()
         self._scroll_to_bottom = True
         self.render_messages()
-        if answer and getattr(self, "voice_reply_enabled", True):
-            self.speak_reply(answer)
-        if self.voice_continuous and self.voice_listening:
-            delay = max(2.0, min(18.0, len(text) / 14.0 + 1.5))
-            Clock.schedule_once(lambda dt: self._start_voice_capture(), delay)
-
-    def switch_voice_mode(self, *_):
-        self.voice_continuous = not self.voice_continuous
-        self.voice_mode_button.text = "AUTO" if self.voice_continuous else "1x"
-        self.notice.text = ("Режим непрерывного разговора" if self.voice_continuous
-                            else "Режим одного голосового сообщения")
-
-    def toggle_voice_mode(self, *_):
-        if self.droid is None:
-            self.notice.text = "Голосовой ввод доступен на Android"
+        if self.droid is not None and getattr(self.droid, "_chat_panel", None) is not None:
+            self.droid._run_ui(self.droid.refresh_compact_chat)
+    def send_overlay_message(self, message):
+        message = str(message).strip()
+        if not message:
             return
-        if self.voice_listening:
-            self.voice_listening = False
-            self.mic_button.text = "MIC"
-            self.notice.text = "Прослушивание остановлено"
+        self.chat_messages.append({"role": "user", "text": message})
+        self.chat_messages = self.chat_messages[-200:]
+        self.save_chat()
+        if self.droid is not None:
+            self.droid._run_ui(self.droid.refresh_compact_chat)
+        if any(word in message.lower() for word in ("погод", "температур", "дожд", "ветер")):
+            threading.Thread(target=self._weather_worker, args=(message,), daemon=True).start()
             return
-        self.voice_listening = True
-        self.mic_button.text = "STOP"
-        self.notice.text = ("Слушаю… говори" if self.voice_continuous
-                            else "Скажи сообщение для Байта")
-        self._start_voice_capture()
+        with self.queue_lock:
+            self.request_queue.put(message)
+            self.ai_busy = True
+            if self.queue_thread is None:
+                self.queue_thread = threading.Thread(target=self._queue_worker, daemon=True)
+                self.queue_thread.start()
 
-    def _start_voice_capture(self):
-        if not self.voice_listening or self.droid is None:
-            return
+    def _weather_worker(self, message):
+        """Получает актуальную погоду через Open-Meteo; по умолчанию — Ташкент."""
+        import re
+        import urllib.parse
+        import urllib.request
         try:
-            from android.permissions import check_permission, request_permissions
-            if not check_permission("android.permission.RECORD_AUDIO"):
-                request_permissions(["android.permission.RECORD_AUDIO"],
-                                     lambda p, g: Clock.schedule_once(
-                                         lambda dt: self._start_voice_capture(), 0))
-                return
-            self.droid.bind_activity_result(self._on_speech_result)
-            self.droid.start_speech_recognition(self.speech_request_code)
-        except Exception as exc:
-            self.notice.text = "Не удалось запустить микрофон: " + str(exc)
-            self.voice_listening = False
-            self.mic_button.text = "MIC"
+            match = re.search(
+                r"\bв\s+([а-яёa-z -]{2,40}?)(?=\s+(?:сегодня|завтра|сейчас|какая|какой|какое|погода|температура|дождь|ветер)|[?!.,]|$)",
+                message.lower(),
+            )
+            city = match.group(1).strip(" .,!?") if match else "Ташкент"
+            city = {
+                "ташкенте": "Ташкент", "самарканде": "Самарканд",
+                "бухаре": "Бухара", "андижане": "Андижан",
+                "фергане": "Фергана", "москве": "Москва",
+                "санкт-петербурге": "Санкт-Петербург",
+                "лондоне": "Лондон",
+            }.get(city, city).strip() or "Ташкент"
 
-    def _on_speech_result(self, request_code, result_code, intent):
-        if request_code != self.speech_request_code:
-            return
-        recognized = False
-        try:
-            if intent is not None:
-                RecognizerIntent = self.droid.autoclass("android.speech.RecognizerIntent")
-                results = intent.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
-                if results is not None and results.size() > 0:
-                    phrase = str(results.get(0)).strip()
-                    if phrase:
-                        recognized = True
-                        self.chat_input.text = phrase
-                        self.send_message()
-        except Exception as exc:
-            self.notice.text = "Ошибка распознавания: " + str(exc)
-        if not self.voice_continuous:
-            self.voice_listening = False
-            self.mic_button.text = "MIC"
-            if not recognized:
-                self.notice.text = "Речь не распознана. Попробуй ещё раз."
-        elif not recognized:
-            Clock.schedule_once(lambda dt: self._start_voice_capture(), 1.5)
+            query = urllib.parse.urlencode({
+                "name": city, "count": 1, "language": "ru", "format": "json"
+            })
+            with urllib.request.urlopen(
+                "https://geocoding-api.open-meteo.com/v1/search?" + query, timeout=15
+            ) as response:
+                geo = json.loads(response.read().decode("utf-8"))
+            results = geo.get("results") or []
+            if not results:
+                raise ValueError("Не нашёл такой город. Уточни название.")
+            place = results[0]
 
-    def speak_reply(self, text):
-        if self.droid is None:
-            return
-        try:
-            self.droid.speak(text)
+            query = urllib.parse.urlencode({
+                "latitude": place["latitude"],
+                "longitude": place["longitude"],
+                "current": "temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,precipitation",
+                "timezone": "auto",
+            })
+            with urllib.request.urlopen(
+                "https://api.open-meteo.com/v1/forecast?" + query, timeout=15
+            ) as response:
+                data = json.loads(response.read().decode("utf-8"))
+            current = data.get("current", {})
+            answer = (
+                "Погода: %s, %s\nТемпература: %s°C (ощущается как %s°C)\n"
+                "Влажность: %s%%\nВетер: %s км/ч\nОсадки: %s мм"
+            ) % (
+                place.get("name", city), place.get("country", ""),
+                current.get("temperature_2m", "—"),
+                current.get("apparent_temperature", "—"),
+                current.get("relative_humidity_2m", "—"),
+                current.get("wind_speed_10m", "—"),
+                current.get("precipitation", "—"),
+            )
         except Exception as exc:
-            if hasattr(self, "notice"):
-                self.notice.text = "Не удалось озвучить ответ: " + str(exc)
+            answer = "Не удалось получить погоду: " + str(exc)
+        Clock.schedule_once(lambda dt, value=answer: self._append_local_answer(value), 0)
+
+    def _append_local_answer(self, answer):
+        self.chat_messages.append({"role": "assistant", "text": answer})
+        self.chat_messages = self.chat_messages[-200:]
+        self.save_chat()
+        self._scroll_to_bottom = True
+        if hasattr(self, "chat_list"):
+            self.render_messages()
+        if hasattr(self, "notice"):
+            self.notice.text = ("Погода получена" if not answer.startswith("Не удалось")
+                                else "Ошибка погоды")
+        if self.droid is not None and getattr(self.droid, "_chat_panel", None) is not None:
+            self.droid._run_ui(self.droid.refresh_compact_chat)
 
     def clear_chat(self):
         self.chat_messages = []
@@ -597,6 +921,17 @@ class ByteApp(App):
         self.say("Запускаю… можно выходить из приложения")
         self.droid.ask_battery()
         Clock.schedule_once(self.refresh, 1.0)
+
+    def on_pause(self):
+        # Android overlay остаётся поверх других приложений после сворачивания.
+        if self.droid is not None and self.droid.can_overlay():
+            self.droid.show_floating_robot(self)
+        return True
+
+    def on_resume(self):
+        if self.droid is not None:
+            self.droid.hide_floating_overlay()
+
 
 
 if __name__ == "__main__":
