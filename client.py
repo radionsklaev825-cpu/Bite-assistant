@@ -5,7 +5,7 @@ import urllib.error
 import urllib.request
 
 # После публикации Worker впиши сюда его HTTPS URL.
-AI_ENDPOINT = "PASTE_WORKER_HTTPS_URL_HERE"
+AI_ENDPOINT = "https://script.google.com/macros/s/AKfycbx2MqWpbC6Sk-DdLBehhA43bvkKJ3DywzqG_bBUqW5SWWn_26zyiVIyBoVPFHjnrG8/exec"
 
 
 class AIClientError(Exception):
