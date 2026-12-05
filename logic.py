@@ -35,8 +35,11 @@ def translit(text):
 
 
 def is_wake(text):
-    t = clean(text)
-    return all(w in t for w in WAKE_WORDS)
+    """Поддерживает обе фразы активации: «Байт» и «Запуск, Байт»."""
+    words = clean(text).split()
+    if "байт" in words:
+        return True
+    return all(w in words for w in WAKE_WORDS)
 
 
 def parse_command(text):

@@ -37,8 +37,18 @@ class Droid:
     """Всё, что связано с Android, в одном месте."""
 
     def __init__(self):
-        from jnius import autoclass
+        from jnius import autoclass, PythonJavaClass, java_method
+        from android import activity as android_activity
         self.autoclass = autoclass
+        self.PythonJavaClass = PythonJavaClass
+        self.java_method = java_method
+        self.android_activity = android_activity
+        self._activity_result_callback = None
+        self._activity_result_bound = False
+        self._tts = None
+        self._tts_ready = False
+        self._tts_pending = []
+        self._tts_init_listener = None
         self.act = autoclass("org.kivy.android.PythonActivity").mActivity
         self.pkg = str(self.act.getPackageName())
         self.Intent = autoclass("android.content.Intent")
@@ -52,7 +62,7 @@ class Droid:
     def start_service(self):
         cls = self.service_cls()
         try:
-            cls.start(self.act, "icon", "Байт", "Байт работает. Скажи «Запуск, Байт»", "")
+            cls.start(self.act, "icon", "Байт", "Байт работает. Скажи «Байт» или «Запуск, Байт»", "")
         except Exception:
             cls.start(self.act, "")
 
@@ -88,6 +98,19 @@ class Droid:
         except Exception:
             pass
 
+    def bind_activity_result(self, callback):
+        # python-for-android exposes Activity results through android.activity,
+        # not through PythonActivity.bind(). Bind once to avoid duplicate calls.
+        self._activity_result_callback = callback
+        if not self._activity_result_bound:
+            self.android_activity.bind(on_activity_result=self._dispatch_activity_result)
+            self._activity_result_bound = True
+
+    def _dispatch_activity_result(self, request_code, result_code, intent):
+        callback = self._activity_result_callback
+        if callback is not None:
+            callback(request_code, result_code, intent)
+
     def start_speech_recognition(self, request_code):
         Intent = self.autoclass("android.content.Intent")
         RecognizerIntent = self.autoclass("android.speech.RecognizerIntent")
@@ -95,24 +118,55 @@ class Droid:
         intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL,
                        RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
         intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ru-RU")
+        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "ru-RU")
+        intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
         intent.putExtra(RecognizerIntent.EXTRA_PROMPT, "Говори, я слушаю")
         self.act.startActivityForResult(intent, request_code)
 
-    def speak(self, text):
+    def _init_tts(self):
         TextToSpeech = self.autoclass("android.speech.tts.TextToSpeech")
         Locale = self.autoclass("java.util.Locale")
-        if self._tts is None:
-            self._tts = TextToSpeech(self.act, None)
-            try:
-                self._tts.setLanguage(Locale("ru", "RU"))
-            except Exception:
-                pass
-        self._tts.speak(text, 0, None, "byte_reply")
+        droid = self
 
-    def __getattr__(self, name):
-        if name == "_tts":
-            return None
-        raise AttributeError(name)
+        class InitListener(self.PythonJavaClass):
+            __javainterfaces__ = ["android/speech/tts/TextToSpeech$OnInitListener"]
+            __javacontext__ = "app"
+
+            @self.java_method("(I)V")
+            def onInit(listener_self, status):
+                try:
+                    if status == TextToSpeech.SUCCESS:
+                        result = droid._tts.setLanguage(Locale.forLanguageTag("ru-RU"))
+                        droid._tts_ready = result not in (
+                            TextToSpeech.LANG_MISSING_DATA,
+                            TextToSpeech.LANG_NOT_SUPPORTED,
+                        )
+                    else:
+                        droid._tts_ready = False
+                except Exception:
+                    droid._tts_ready = False
+                pending = list(droid._tts_pending)
+                droid._tts_pending.clear()
+                if droid._tts_ready:
+                    for item in pending:
+                        droid._speak_now(item)
+
+        self._tts_init_listener = InitListener()
+        self._tts = TextToSpeech(self.act, self._tts_init_listener)
+
+    def _speak_now(self, text):
+        TextToSpeech = self.autoclass("android.speech.tts.TextToSpeech")
+        self._tts.speak(str(text), TextToSpeech.QUEUE_FLUSH, None, "byte_reply")
+
+    def speak(self, text):
+        if not text:
+            return
+        if self._tts is None:
+            self._init_tts()
+        if self._tts_ready:
+            self._speak_now(text)
+        else:
+            self._tts_pending.append(str(text))
 
     def status_text(self):
         try:
@@ -455,7 +509,7 @@ class ByteApp(App):
                                      lambda p, g: Clock.schedule_once(
                                          lambda dt: self._start_voice_capture(), 0))
                 return
-            self.droid.act.bind(on_activity_result=self._on_speech_result)
+            self.droid.bind_activity_result(self._on_speech_result)
             self.droid.start_speech_recognition(self.speech_request_code)
         except Exception as exc:
             self.notice.text = "Не удалось запустить микрофон: " + str(exc)
@@ -468,9 +522,8 @@ class ByteApp(App):
         recognized = False
         try:
             if intent is not None:
-                results = intent.getStringArrayListExtra(
-                    self.droid.autoclass("android.speech.SpeechRecognizer").RESULTS_RECOGNITION
-                )
+                RecognizerIntent = self.droid.autoclass("android.speech.RecognizerIntent")
+                results = intent.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
                 if results is not None and results.size() > 0:
                     phrase = str(results.get(0)).strip()
                     if phrase:
@@ -482,6 +535,8 @@ class ByteApp(App):
         if not self.voice_continuous:
             self.voice_listening = False
             self.mic_button.text = "MIC"
+            if not recognized:
+                self.notice.text = "Речь не распознана. Попробуй ещё раз."
         elif not recognized:
             Clock.schedule_once(lambda dt: self._start_voice_capture(), 1.5)
 

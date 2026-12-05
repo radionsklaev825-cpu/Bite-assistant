@@ -15,7 +15,7 @@ from apps import ALIASES
 from logic import (is_wake, match_alias, match_label, parse_command, spoken_names)
 
 # ---- настройки -------------------------------------------------------------
-WAKE_GRAMMAR = '["запуск байт", "байт", "запуск", "[unk]"]'   # + запасные слова против ложных срабатываний
+WAKE_GRAMMAR = '["запуск байт", "байт", "[unk]"]'  # обе фразы активации
 COMMAND_TIMEOUT = 8.0                         # сек. ждать команду после «Байт на связи»
 SAMPLE_RATE = 16000.0
 ALIAS_MIN = 0.84                              # порог совпадения со списком apps.py
@@ -304,7 +304,7 @@ def handle_command(ear, grammar):
 
 
 def idle_status():
-    text = "Байт работает. Скажи «Запуск, Байт»"
+    text = "Байт работает. Скажи «Байт» или «Запуск, Байт»"
     if KNOWN:
         text += "\nПонимаю названий приложений: %d" % KNOWN
     if LAST:
