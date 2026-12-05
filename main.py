@@ -3,6 +3,7 @@
 import json
 import os
 import threading
+import queue
 
 from kivy.app import App
 from kivy.clock import Clock
@@ -21,6 +22,8 @@ from kivy.utils import get_color_from_hex, platform
 from client import AIClient, AIClientError
 
 Window.clearcolor = get_color_from_hex("#050B1F")
+# Keep the focused input visible when Android opens the soft keyboard.
+Window.softinput_mode = "resize"
 
 PERMS = ["android.permission.RECORD_AUDIO", "android.permission.POST_NOTIFICATIONS"]
 BLUE = "#1E6BFF"
@@ -85,6 +88,32 @@ class Droid:
         except Exception:
             pass
 
+    def start_speech_recognition(self, request_code):
+        Intent = self.autoclass("android.content.Intent")
+        RecognizerIntent = self.autoclass("android.speech.RecognizerIntent")
+        intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                       RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ru-RU")
+        intent.putExtra(RecognizerIntent.EXTRA_PROMPT, "Говори, я слушаю")
+        self.act.startActivityForResult(intent, request_code)
+
+    def speak(self, text):
+        TextToSpeech = self.autoclass("android.speech.tts.TextToSpeech")
+        Locale = self.autoclass("java.util.Locale")
+        if self._tts is None:
+            self._tts = TextToSpeech(self.act, None)
+            try:
+                self._tts.setLanguage(Locale("ru", "RU"))
+            except Exception:
+                pass
+        self._tts.speak(text, 0, None, "byte_reply")
+
+    def __getattr__(self, name):
+        if name == "_tts":
+            return None
+        raise AttributeError(name)
+
     def status_text(self):
         try:
             d = str(self.act.getExternalFilesDir(None).getAbsolutePath())
@@ -126,6 +155,15 @@ class ByteApp(App):
         self.chat_messages = []
         self.ai_client = AIClient()
         self.ai_busy = False
+        self.request_queue = queue.Queue()
+        self.queue_thread = None
+        self.queue_lock = threading.Lock()
+        self.voice_continuous = False
+        self.voice_listening = False
+        self.voice_reply_enabled = True
+        self.speech_request_code = 7412
+        self.tts = None
+        self._scroll_to_bottom = True
         self.chat_file = os.path.join(self.user_data_dir, "chat_history.json")
         self.load_chat()
         self.show_home()
@@ -225,7 +263,7 @@ class ByteApp(App):
         self.notice.bind(size=lambda w, s: setattr(w, "text_size", (s[0], None)))
         root.add_widget(self.notice)
 
-        composer = BoxLayout(size_hint_y=None, height=dp(54), spacing=dp(7))
+        composer = BoxLayout(size_hint_y=None, height=dp(58), spacing=dp(7))
         self.chat_input = TextInput(
             hint_text="Напиши сообщение Байту…", multiline=False,
             font_size=sp(16), padding=(dp(12), dp(14)),
@@ -233,13 +271,28 @@ class ByteApp(App):
             background_color=get_color_from_hex("#172442"),
             foreground_color=get_color_from_hex(TEXT),
             hint_text_color=get_color_from_hex("#7D91B8"),
-            cursor_color=get_color_from_hex("#FFFFFF")
+            cursor_color=get_color_from_hex("#FFFFFF"),
+            size_hint_x=1
         )
         self.chat_input.bind(on_text_validate=self.send_message)
-        self.send_button = NeonButton(text="➤", size_hint_x=None, width=dp(56),
-                                      font_size=sp(22), bold=True)
+        self.mic_button = Button(
+            text="MIC", size_hint_x=None, width=dp(50), font_size=sp(13),
+            background_normal="", background_color=get_color_from_hex("#18345F"),
+            color=get_color_from_hex(TEXT)
+        )
+        self.mic_button.bind(on_release=self.toggle_voice_mode)
+        self.voice_mode_button = Button(
+            text="1x", size_hint_x=None, width=dp(42), font_size=sp(12),
+            background_normal="", background_color=get_color_from_hex("#26324D"),
+            color=get_color_from_hex(TEXT)
+        )
+        self.voice_mode_button.bind(on_release=self.switch_voice_mode)
+        self.send_button = NeonButton(text="SEND", size_hint_x=None, width=dp(56),
+                                      font_size=sp(25), bold=True)
         self.send_button.bind(on_release=self.send_message)
         composer.add_widget(self.chat_input)
+        composer.add_widget(self.voice_mode_button)
+        composer.add_widget(self.mic_button)
         composer.add_widget(self.send_button)
         root.add_widget(composer)
 
@@ -252,6 +305,8 @@ class ByteApp(App):
     def render_messages(self):
         if not hasattr(self, "chat_list"):
             return
+        if hasattr(self, "chat_scroll") and self.chat_list.children:
+            self._scroll_to_bottom = self.chat_scroll.scroll_y <= 0.05
         self.chat_list.clear_widgets()
         if not self.chat_messages:
             empty = Label(text="Начни разговор с Байтом", size_hint_y=None,
@@ -286,11 +341,11 @@ class ByteApp(App):
             bubble.bind(height=lambda w, h: setattr(row, "height", h + dp(4)))
             row.add_widget(bubble)
             self.chat_list.add_widget(row)
-        if hasattr(self, "chat_scroll"):
-            Clock.schedule_once(lambda *_: setattr(self.chat_scroll, "scroll_y", 0), 0.05)
+        if hasattr(self, "chat_scroll") and self._scroll_to_bottom:
+            Clock.schedule_once(lambda *_: setattr(self.chat_scroll, "scroll_y", 0), 0.08)
 
     def send_message(self, *_):
-        if not hasattr(self, "chat_input") or self.ai_busy:
+        if not hasattr(self, "chat_input"):
             return
         message = self.chat_input.text.strip()
         if not message:
@@ -299,47 +354,150 @@ class ByteApp(App):
         self.chat_messages = self.chat_messages[-200:]
         self.chat_input.text = ""
         self.save_chat()
+        self._scroll_to_bottom = True
         self.render_messages()
-        self.ai_busy = True
-        if hasattr(self, "send_button"):
-            self.send_button.disabled = True
-        if hasattr(self, "notice"):
-            self.notice.text = "Байт думает…"
+        with self.queue_lock:
+            self.request_queue.put(message)
+            self.ai_busy = True
+            self.send_button.disabled = False
+            self.notice.text = "Байт отвечает…"
+            if self.queue_thread is None:
+                self.queue_thread = threading.Thread(target=self._queue_worker, daemon=True)
+                self.queue_thread.start()
+
+    def _queue_worker(self):
+        # Убираем из начального контекста вопросы, которые уже стоят в очереди.
+        pending_count = self.request_queue.qsize()
+        snapshot = list(self.chat_messages)
+        if pending_count:
+            snapshot = snapshot[:-pending_count]
         history = [
             {"role": item["role"], "content": item["text"]}
-            for item in self.chat_messages[-12:]
+            for item in snapshot[-12:]
             if item.get("role") in ("user", "assistant")
         ]
-        threading.Thread(target=self._request_ai, args=(history,), daemon=True).start()
-
-    def _request_ai(self, history):
-        try:
-            answer = self.ai_client.chat(history)
-            Clock.schedule_once(lambda dt: self._finish_ai(answer, None), 0)
-        except AIClientError as exc:
-            error_text = str(exc)
-            Clock.schedule_once(lambda dt: self._finish_ai(None, error_text), 0)
-        except Exception:
+        while True:
+            try:
+                message = self.request_queue.get(timeout=0.8)
+            except queue.Empty:
+                with self.queue_lock:
+                    if self.request_queue.empty():
+                        self.queue_thread = None
+                        break
+                continue
+            history.append({"role": "user", "content": message})
+            try:
+                answer = self.ai_client.chat(history[-12:])
+                error = None
+            except AIClientError as exc:
+                answer, error = None, str(exc)
+            except Exception:
+                answer, error = None, "Не удалось связаться с ИИ-сервером."
+            final_text = answer if answer else ("Ошибка: " + error)
+            history.append({"role": "assistant", "content": final_text})
             Clock.schedule_once(
-                lambda dt: self._finish_ai(None, "Не удалось связаться с ИИ-сервером."),
-                0
+                lambda dt, a=answer, e=error: self._finish_ai(a, e), 0
             )
+            self.request_queue.task_done()
+        Clock.schedule_once(lambda dt: self._queue_idle(), 0)
 
-    def _finish_ai(self, answer, error):
+    def _queue_idle(self):
+        with self.queue_lock:
+            if self.queue_thread is not None or not self.request_queue.empty():
+                return
         self.ai_busy = False
+        if hasattr(self, "notice"):
+            self.notice.text = "Готово"
         if hasattr(self, "send_button"):
             self.send_button.disabled = False
-        if hasattr(self, "notice"):
-            self.notice.text = "Готово" if answer else "Не удалось получить ответ"
+
+    def _finish_ai(self, answer, error):
         text = answer if answer else ("Ошибка: " + error)
         self.chat_messages.append({"role": "assistant", "text": text})
         self.chat_messages = self.chat_messages[-200:]
         self.save_chat()
+        self._scroll_to_bottom = True
         self.render_messages()
+        if answer and getattr(self, "voice_reply_enabled", True):
+            self.speak_reply(answer)
+        if self.voice_continuous and self.voice_listening:
+            delay = max(2.0, min(18.0, len(text) / 14.0 + 1.5))
+            Clock.schedule_once(lambda dt: self._start_voice_capture(), delay)
+
+    def switch_voice_mode(self, *_):
+        self.voice_continuous = not self.voice_continuous
+        self.voice_mode_button.text = "AUTO" if self.voice_continuous else "1x"
+        self.notice.text = ("Режим непрерывного разговора" if self.voice_continuous
+                            else "Режим одного голосового сообщения")
+
+    def toggle_voice_mode(self, *_):
+        if self.droid is None:
+            self.notice.text = "Голосовой ввод доступен на Android"
+            return
+        if self.voice_listening:
+            self.voice_listening = False
+            self.mic_button.text = "MIC"
+            self.notice.text = "Прослушивание остановлено"
+            return
+        self.voice_listening = True
+        self.mic_button.text = "STOP"
+        self.notice.text = ("Слушаю… говори" if self.voice_continuous
+                            else "Скажи сообщение для Байта")
+        self._start_voice_capture()
+
+    def _start_voice_capture(self):
+        if not self.voice_listening or self.droid is None:
+            return
+        try:
+            from android.permissions import check_permission, request_permissions
+            if not check_permission("android.permission.RECORD_AUDIO"):
+                request_permissions(["android.permission.RECORD_AUDIO"],
+                                     lambda p, g: Clock.schedule_once(
+                                         lambda dt: self._start_voice_capture(), 0))
+                return
+            self.droid.act.bind(on_activity_result=self._on_speech_result)
+            self.droid.start_speech_recognition(self.speech_request_code)
+        except Exception as exc:
+            self.notice.text = "Не удалось запустить микрофон: " + str(exc)
+            self.voice_listening = False
+            self.mic_button.text = "MIC"
+
+    def _on_speech_result(self, request_code, result_code, intent):
+        if request_code != self.speech_request_code:
+            return
+        recognized = False
+        try:
+            if intent is not None:
+                results = intent.getStringArrayListExtra(
+                    self.droid.autoclass("android.speech.SpeechRecognizer").RESULTS_RECOGNITION
+                )
+                if results is not None and results.size() > 0:
+                    phrase = str(results.get(0)).strip()
+                    if phrase:
+                        recognized = True
+                        self.chat_input.text = phrase
+                        self.send_message()
+        except Exception as exc:
+            self.notice.text = "Ошибка распознавания: " + str(exc)
+        if not self.voice_continuous:
+            self.voice_listening = False
+            self.mic_button.text = "MIC"
+        elif not recognized:
+            Clock.schedule_once(lambda dt: self._start_voice_capture(), 1.5)
+
+    def speak_reply(self, text):
+        if self.droid is None:
+            return
+        try:
+            self.droid.speak(text)
+        except Exception as exc:
+            if hasattr(self, "notice"):
+                self.notice.text = "Не удалось озвучить ответ: " + str(exc)
 
     def clear_chat(self):
         self.chat_messages = []
         self.save_chat()
+        self._scroll_to_bottom = True
         self.render_messages()
 
     # ---------- голосовой сервис: прежняя логика ----------
