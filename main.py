@@ -8,7 +8,7 @@ import queue
 from kivy.app import App
 from kivy.clock import Clock
 from kivy.core.window import Window
-from kivy.graphics import Color, RoundedRectangle
+from kivy.graphics import Color, RoundedRectangle, Ellipse, Line
 from kivy.metrics import dp, sp
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.button import Button
@@ -123,12 +123,31 @@ class Droid:
         return obj
 
     def show_floating_robot(self, app):
-        """Создаёт настоящий Android overlay, не Kivy-виджет внутри Activity."""
+        """Создаёт системное Android-окно при сворачивании приложения."""
         if not self.can_overlay():
+            self._overlay_error = "Нет разрешения «Поверх других окон»"
             return False
         self._overlay_app = app
-        self._run_ui(self._create_robot_overlay)
-        return True
+        try:
+            # on_pause вызывается Android/Kivy на UI-потоке. Создаём окно сразу,
+            # не ставим Runnable в очередь Activity, которая уже уходит в фон.
+            self._create_robot_overlay()
+            self._overlay_error = None
+            return True
+        except Exception as exc:
+            self._overlay_error = "Не удалось создать плавающее окно: {}".format(exc)
+            # Если робот успел добавиться, удаляем его, чтобы следующая попытка
+            # не упёрлась в уже существующее системное View.
+            for attr in ("_z_view", "_robot_view"):
+                view = getattr(self, attr, None)
+                if view is not None and getattr(self, "_wm", None) is not None:
+                    try:
+                        self._wm.removeView(view)
+                    except Exception:
+                        pass
+                setattr(self, attr, None)
+            self._wm = None
+            return False
 
     def _create_robot_overlay(self):
         if getattr(self, "_robot_view", None) is not None:
@@ -162,7 +181,6 @@ class Droid:
         bg.setCornerRadius(self._dp(28))
         bg.setStroke(self._dp(2), Color.rgb(125, 190, 255))
         robot.setBackground(bg)
-        self._robot_view = robot
         params = LayoutParams(self._dp(58), self._dp(58),
                               LayoutParams.TYPE_APPLICATION_OVERLAY,
                               LayoutParams.FLAG_NOT_FOCUSABLE | LayoutParams.FLAG_LAYOUT_IN_SCREEN,
@@ -209,6 +227,7 @@ class Droid:
         self._keep_java(RobotTouch())
         robot.setOnTouchListener(self._overlay_refs[-1])
         self._wm.addView(robot, params)
+        self._robot_view = robot
 
         z = TextView(self.act)
         z.setTextColor(Color.WHITE)
@@ -223,8 +242,8 @@ class Droid:
         zparams.gravity = Gravity.TOP | Gravity.RIGHT
         zparams.x = params.x
         zparams.y = params.y - self._dp(22)
-        self._z_view, self._z_params = z, zparams
         self._wm.addView(z, zparams)
+        self._z_view, self._z_params = z, zparams
 
         self._chat_panel = None
         self._chat_text = None
@@ -381,7 +400,14 @@ class Droid:
         composer.addView(edit, LinearLayout.LayoutParams(0, self._dp(48), 1))
         send = Button(self.act)
         send.setText("➤")
-        composer.addView(send, LinearLayout.LayoutParams(self._dp(54), self._dp(48)))
+        send.setTextSize(18)
+        send.setTextColor(Color.WHITE)
+        send.setAllCaps(False)
+        send_bg = GradientDrawable()
+        send_bg.setColor(Color.rgb(30, 107, 255))
+        send_bg.setCornerRadius(self._dp(24))
+        send.setBackground(send_bg)
+        composer.addView(send, LinearLayout.LayoutParams(self._dp(48), self._dp(48)))
         panel.addView(composer)
         back = Button(self.act)
         back.setText("Открыть приложение")
@@ -488,7 +514,10 @@ class Droid:
                         pass
                     setattr(self, attr, None)
         if getattr(self, "_wm", None) is not None:
-            self._run_ui(remove)
+            try:
+                remove()
+            except Exception:
+                pass
 
     def status_text(self):
         try:
@@ -520,6 +549,46 @@ class NeonButton(Button):
 
     def set_color(self, hexcolor):
         self._color.rgba = get_color_from_hex(hexcolor)
+
+
+class SendIconButton(Button):
+    """Компактная круглая кнопка отправки с нарисованной иконкой."""
+    def __init__(self, **kwargs):
+        kwargs.setdefault("text", "")
+        kwargs.setdefault("size_hint_x", None)
+        kwargs.setdefault("width", dp(48))
+        kwargs.setdefault("size_hint_y", None)
+        kwargs.setdefault("height", dp(48))
+        kwargs.setdefault("background_normal", "")
+        kwargs.setdefault("background_down", "")
+        kwargs.setdefault("background_color", (0, 0, 0, 0))
+        super().__init__(**kwargs)
+        with self.canvas.before:
+            self._bg_color = Color(*get_color_from_hex(BLUE))
+            self._bg_circle = Ellipse(pos=self.pos, size=self.size)
+        with self.canvas.after:
+            self._icon_color = Color(1, 1, 1, 1)
+            self._plane_outer = Line(points=[], width=2.0, joint="round", cap="round")
+            self._plane_fold = Line(points=[], width=2.0, joint="round", cap="round")
+        self.bind(pos=self._update_icon, size=self._update_icon)
+        self._update_icon()
+
+    def _update_icon(self, *_):
+        x, y = self.pos
+        w, h = self.size
+        self._bg_circle.pos = self.pos
+        self._bg_circle.size = self.size
+        self._plane_outer.points = [
+            x + w*.24, y + h*.50,
+            x + w*.79, y + h*.77,
+            x + w*.64, y + h*.20,
+            x + w*.24, y + h*.50,
+        ]
+        self._plane_fold.points = [
+            x + w*.24, y + h*.50,
+            x + w*.53, y + h*.49,
+            x + w*.64, y + h*.20,
+        ]
 
 
 class ByteApp(App):
@@ -649,8 +718,7 @@ class ByteApp(App):
         self.chat_input.bind(on_text_validate=self.send_message)
         # Голосовой сервис для запуска приложений работает отдельно;
         # поле чата остаётся текстовым, без режима голосового диалога.
-        self.send_button = NeonButton(text="➤", size_hint_x=None, width=dp(48),
-                                      font_size=sp(22), bold=True)
+        self.send_button = SendIconButton()
         self.send_button.bind(on_release=self.send_message)
         composer.add_widget(self.chat_input)
         composer.add_widget(self.send_button)
@@ -923,14 +991,17 @@ class ByteApp(App):
         Clock.schedule_once(self.refresh, 1.0)
 
     def on_pause(self):
-        # Android overlay остаётся поверх других приложений после сворачивания.
-        if self.droid is not None and self.droid.can_overlay():
+        # Системное окно создаётся до ухода Activity в фон.
+        if self.droid is not None:
             self.droid.show_floating_robot(self)
         return True
 
     def on_resume(self):
         if self.droid is not None:
             self.droid.hide_floating_overlay()
+            error = getattr(self.droid, "_overlay_error", None)
+            if error and hasattr(self, "status"):
+                self.status.text = error
 
 
 
